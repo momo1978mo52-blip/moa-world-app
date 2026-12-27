@@ -69,7 +69,63 @@ function readBackupFileText(file){
     r.readAsText(file);
   });
 }
-importFile.addEventListener('change',async e=>{const file=e.target.files?.[0];if(!file)return;try{const data=JSON.parse(await readBackupFileText(file));for(const s of STORES){for(const row of data.stores?.[s]||[]){if(s==='images'&&!row.dataUrl){const old=await getOne('images',row.id);await put(s,old?.dataUrl?{...row,dataUrl:old.dataUrl}:row)}else await put(s,row)}}await log('復元','backup','import',`バックアップ ${data.exportedAt||''} を読み込み`);toast(data.includesImageData===false?'軽量バックアップを読み込みました':'バックアップを読み込みました');render()}catch(err){alert('読み込みに失敗しました: '+err.message)}finally{importFile.value=''}});
+// Accept files regardless of Android MIME classification; validate before any database write.
+function validateBackup(data){
+  if(!data || typeof data !== 'object' || !data.stores || !Array.isArray(data.stores.members)){
+    throw new Error('MOA WORLDのバックアップJSONを選択してください');
+  }
+  for(const name of STORES){
+    const rows=data.stores[name];
+    if(rows===undefined && String(data.version)!=='9.2')continue;
+    if(!Array.isArray(rows))throw new Error('バックアップの項目が不正です: '+name);
+    const ids=new Set();
+    for(const row of rows){
+      if(!row || typeof row!=='object' || Array.isArray(row) || typeof row.id!=='string' || !row.id.trim() || ids.has(row.id)){
+        throw new Error('バックアップ内に無効・重複したIDがあります: '+name);
+      }
+      ids.add(row.id);
+    }
+  }
+  return data;
+}
+function mergeBackup(data){
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction(STORES,'readwrite');
+    let failure;
+    tx.oncomplete=()=>resolve();
+    tx.onabort=()=>reject(failure||tx.error||new Error('読み込みを中断しました。保存データは変更されていません。'));
+    const abort=err=>{failure=err;try{tx.abort()}catch(e){reject(err)}};
+    try{
+      for(const name of STORES){
+        const store=tx.objectStore(name);
+        for(const row of data.stores[name]||[]){
+          if(name==='images'&&!row.dataUrl){
+            const req=store.get(row.id);
+            req.onsuccess=()=>{try{const old=req.result;store.put(old?.dataUrl?{...row,dataUrl:old.dataUrl}:row)}catch(err){abort(err)}};
+          }else store.put(row);
+        }
+      }
+      tx.objectStore('history').put({id:uid('hist'),action:'復元',targetType:'backup',targetId:'import',detail:'バックアップ '+(data.exportedAt||'')+' を読み込み',changedAt:now()});
+    }catch(err){abort(err)}
+  });
+}
+let importingBackup=false;
+importFile.addEventListener('change',async e=>{
+  const file=e.target.files?.[0];if(!file||importingBackup)return;
+  importingBackup=true;
+  try{
+    const data=validateBackup(JSON.parse(await readBackupFileText(file)));
+    const counts='人物 '+data.stores.members.length+'件、画像 '+(data.stores.images||[]).length+'件';
+    if(!confirm(file.name+'\n'+counts+'\n同じIDのデータを更新し、それ以外の既存データは残します。読み込みますか？'))return;
+    showModal('バックアップ読込','<div class="empty">読み込み中です。アプリを閉じずにお待ちください…</div>');
+    // All six stores commit together; failure rolls back the entire import.
+    await mergeBackup(data);
+    closeModal();
+    toast(data.includesImageData===false?'軽量バックアップを読み込みました':'バックアップを読み込みました');
+    render();
+  }catch(err){closeModal();alert('読み込みに失敗しました: '+err.message)}
+  finally{importFile.value='';importingBackup=false;}
+});
 
 function toast(msg){const old=document.querySelector('.toast');if(old)old.remove();const t=document.createElement('div');t.className='toast';t.textContent=msg;document.body.appendChild(t);setTimeout(()=>t.remove(),2200)}
 
